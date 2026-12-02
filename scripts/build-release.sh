@@ -9,7 +9,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$SCRIPT_DIR"
 DIST_DIR="${DIST_DIR:-${SCRIPT_DIR}/dist}"
 DIST_BIN="$DIST_DIR/bin"
-VERSION="${VERSION:-1.3.6}"
+VERSION="${VERSION:-1.3.7}"
 COMMIT="${COMMIT:-$(git rev-parse --short HEAD 2>/dev/null || echo unknown)}"
 BUILD_TIME="${BUILD_TIME:-$(date -u +"%Y-%m-%dT%H:%M:%SZ")}"
 case "$VERSION$COMMIT" in *[!a-zA-Z0-9._+-]*) echo "Invalid release identifier" >&2; exit 2 ;; esac
@@ -66,7 +66,7 @@ cat > "$DIST_DIR/version.json" <<EOF
   "commit": "${COMMIT}",
   "build_time": "${BUILD_TIME}",
   "min_version": "1.0.0",
-  "release_notes": "NetRiser 1.3.6: local block recovery now also runs on Linux and macOS. The host tests SSH against its own address through a temporary virtual Ethernet pair (so loopback rules do not hide a block), and when two checks fail it undoes what is new since it last worked: Linux nftables/iptables tables (new ones removed, changed ones put back to the working copy), new firewall services and unsigned out-of-tree kernel modules; macOS pf, its rules, block-all-incoming and firewall daemons. On Windows, a test-signed driver that ran for hours before blocking is now caught too (new setting local_block_untrusted_drivers, asked in setup and the .exe installer). Linux and macOS install offline from the downloaded file: sudo ./netriser-<os>-<arch> install. Undo with nr blockers restore all.",
+  "release_notes": "NetRiser 1.3.7: local block recovery no longer reopens SSH that is restricted to some addresses. On Linux a failed self-probe is tried again with a temporary rule admitting only the probe on its virtual interface, so an allowlist is not taken for a block. Before disabling anything, NetRiser checks whether people still get in (an SSH login, or a connection that is still sending) and changes nothing if they do. Firewall changes are now only reported by default; the new setting local_block_undo_firewall (asked in nr setup) lets NetRiser undo them after an hour with nobody getting in. Rules that admit SSH from nowhere at all (for example ufw enabled without an SSH rule) are taken for a mistake either way: everyone logged in is warned at once, and the previous rules come back after an hour with nobody getting in. If NetRiser ever replaces live rules, nr status and nr blockers say FIREWALL DIFFERS until they are restored. The Linux self-probe no longer fails now and then while the port is open.",
   "files": {
     "linux/amd64": {"filename":"netriser-linux-amd64","sha256":"$(hash_file "$DIST_BIN/netriser-linux-amd64")","url":"${RELEASE_PREFIX}/bin/netriser-linux-amd64"},
     "linux/arm64": {"filename":"netriser-linux-arm64","sha256":"$(hash_file "$DIST_BIN/netriser-linux-arm64")","url":"${RELEASE_PREFIX}/bin/netriser-linux-arm64"},

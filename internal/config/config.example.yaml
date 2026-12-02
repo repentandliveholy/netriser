@@ -142,6 +142,11 @@ local_block_untrusted_drivers: true
 # request. true = undo one when the block has lasted
 # local_block_rules_grace_sec with no client connected or logging in
 # meanwhile (the live rules then differ from ufw/firewalld; NetRiser warns).
+# Either way (Linux), rules that admit an access port from no source at all,
+# where they admitted it from somewhere while the host worked (ufw enabled
+# without an SSH rule, the last allow rule deleted), are taken for a mistake:
+# NetRiser warns the logged-in users (wall) at once and puts the previous
+# rules back after local_block_rules_grace_sec if nobody connects or logs in.
 local_block_undo_firewall: false
 local_block_rules_grace_sec: 3600
 access_ports: [22, 3389]

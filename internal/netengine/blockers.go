@@ -783,6 +783,12 @@ type ClientWatcher interface {
 	RecentLogins(ctx context.Context, since time.Time) ([]Login, error)
 }
 
+// UserWarner writes a message to the terminals of the logged-in users
+// (wall), for a mistake they should fix while still connected.
+type UserWarner interface {
+	WarnUsers(ctx context.Context, msg string)
+}
+
 // FirewallConfig names the firewall tools in use (ufw, firewalld,
 // nftables.conf, iptables-persistent, pf.conf) whose own view shows the
 // saved rules rather than the live ones.

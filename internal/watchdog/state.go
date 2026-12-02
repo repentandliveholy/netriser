@@ -63,6 +63,10 @@ type WatchdogState struct {
 	// least once (Linux, macOS). A port that never did is filtered by
 	// design, not blocked, and is not counted.
 	LocalPortsOK []int `json:"local_ports_ok,omitempty"`
+	// PortsAdmitted lists the access ports the firewall rules admitted from
+	// some source while the host worked. When the rules then change so that
+	// one admits no source at all, that is a lockout, not an allowlist.
+	PortsAdmitted []int `json:"ports_admitted,omitempty"`
 	// DisabledComponents were disabled by local block recovery; nr blockers
 	// restore sets them back.
 	DisabledComponents []DisabledComponent `json:"disabled_components,omitempty"`

@@ -66,7 +66,11 @@ func (w *Watchdog) realAccess(ctx context.Context, be netengine.BlockerEngine, s
 
 // guardFirewall splits blockers into those recovery may undo now and the
 // firewall changes it leaves (with Held set).
-func (w *Watchdog) guardFirewall(blockers []netengine.Blocker, since time.Time) (act, held []netengine.Blocker) {
+//
+// closed reports rules that admit an access port from no source at all
+// (they did while the host worked): such a change is undone after the
+// grace period even when local_block_undo_firewall is false.
+func (w *Watchdog) guardFirewall(blockers []netengine.Blocker, since time.Time, closed bool) (act, held []netengine.Blocker) {
 	var fw []netengine.Blocker
 	for _, b := range blockers {
 		if b.FirewallChange() && !b.ReportOnly {
@@ -81,7 +85,7 @@ func (w *Watchdog) guardFirewall(blockers []netengine.Blocker, since time.Time) 
 	g := time.Duration(w.cfg.LocalBlockRulesGraceSec) * time.Second
 	reason := ""
 	switch {
-	case !w.cfg.LocalBlockUndoFirewall:
+	case !w.cfg.LocalBlockUndoFirewall && !closed:
 		reason = "firewall changes are reported, not undone automatically (local_block_undo_firewall: false)"
 	case g == 0:
 	case since.IsZero():
@@ -305,4 +309,34 @@ func staleRulesRecord(d DisabledComponent, images map[string]string, snap *neten
 		}
 	}
 	return putBack != "" && live != putBack && live != d.Image
+}
+
+// closedToAll describes the ports among restricted that the rules admitted
+// from some source while the host worked and now admit from none, or "".
+func (w *Watchdog) closedToAll(ctx context.Context, be netengine.BlockerEngine, restricted, admitted []int) string {
+	ra, ok := be.(netengine.RulesAnalyzer)
+	if !ok {
+		return ""
+	}
+	var parts []string
+	for _, p := range restricted {
+		if !slices.Contains(admitted, p) {
+			continue
+		}
+		if where, err := ra.PortClosedToAll(ctx, p); err == nil && where != "" {
+			parts = append(parts, fmt.Sprintf("port %d (%s)", p, where))
+		}
+	}
+	return strings.Join(parts, ", ")
+}
+
+// warnClosed tells the log and everyone logged in that the firewall now
+// admits an access port from nowhere, while they can still fix it.
+func (w *Watchdog) warnClosed(ctx context.Context, be netengine.BlockerEngine, closed string, since time.Time) {
+	undo := fmt.Sprintf("Unless someone connects or logs in by %s, NetRiser puts back the rules this host last worked with (local_block_rules_grace_sec).",
+		since.Add(time.Duration(w.cfg.LocalBlockRulesGraceSec)*time.Second).Local().Format("15:04"))
+	w.logger.Warn("Local block: the firewall rules now admit %s from no source at all; no new SSH or RDP session can reach this host from anywhere. Sessions already open usually keep working: fix the rules now. %s To keep them as they are, add the ruleset to protected_components.", closed, undo)
+	if uw, ok := be.(netengine.UserWarner); ok {
+		uw.WarnUsers(ctx, "NetRiser: the firewall now admits "+closed+" from NOWHERE. Nobody can open a new SSH session to this host. If your session still works, fix the rules now (for example: ufw allow from <your address> to any port 22). "+undo)
+	}
 }

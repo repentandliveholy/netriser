@@ -186,6 +186,9 @@ func printBlockerScan(scan *watchdog.BlockerScan) {
 	default:
 		fmt.Printf("Firewall:      rule changes are undone only after a block lasts %s with no client connecting or logging in (local_block_undo_firewall: true)\n", time.Duration(scan.RulesGraceSec)*time.Second)
 	}
+	if scan.ClosedToAll != "" {
+		fmt.Printf("CLOSED TO ALL: the changed firewall rules admit %s from no source at all; unless someone connects or logs in, they are put back after local_block_rules_grace_sec\n", scan.ClosedToAll)
+	}
 	if scan.RealAccess != "" {
 		fmt.Printf("Real clients:  %s; the host is not cut off, nothing is disabled automatically\n", scan.RealAccess)
 	}

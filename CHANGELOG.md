@@ -30,6 +30,15 @@ Local block recovery no longer reverts an administrator's firewall change
   that merely survives the change holds it but does not accept it (`ufw
   enable` keeps established sessions), so a real lockout is still undone
   once that session ends.
+- Linux: a change that leaves an access port admitted from no source at all
+  (it was admitted from somewhere while the host worked; for example ufw
+  enabled without an SSH rule) is taken for a mistake even with
+  `local_block_undo_firewall: false`: everyone logged in is warned at once
+  (`wall`), nothing happens while a session is alive, and the previous rules
+  are put back after `local_block_rules_grace_sec` with nobody getting in.
+  NetRiser reads iptables (ufw chains, jumps, ports, interfaces, conntrack
+  state) and nftables (all input base chains must admit); what it cannot
+  read counts as admitting. `nr blockers` shows "CLOSED TO ALL".
 - When a ruleset is replaced, `nr status`, `nr blockers` and a daily log line
   say "FIREWALL DIFFERS" (the live rules differ from ufw/firewalld/pf.conf)
   until `nr blockers restore` or the rules change again.

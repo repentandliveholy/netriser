@@ -330,6 +330,17 @@ restricted rules. Now:
   (`local_block_undo_firewall: true`); then one is undone once the block has
   lasted `local_block_rules_grace_sec` (default 3600) with nobody connecting
   or logging in. Answer no if SSH is admitted from certain addresses only.
+- **Closed to everyone is a mistake.** On Linux NetRiser also reads the
+  rules: when a change leaves an access port admitted from no address and
+  no interface at all, where it was admitted from somewhere before (ufw
+  enabled without an SSH rule, the last allow rule deleted), that is no
+  allowlist. NetRiser writes a warning to every logged-in terminal (`wall`)
+  and to the log at once, waits while a session is alive, and puts the
+  previous rules back once nobody has connected or logged in for
+  `local_block_rules_grace_sec`, whatever `local_block_undo_firewall` says.
+  What it cannot read (named sets, maps, negations) counts as admitting:
+  it may miss such a lockout, never take an allowlist for one. To keep a
+  port closed on purpose, add the ruleset to `protected_components`.
   A login after such a change accepts it as deliberate (`nr status`:
   "Firewall Accepted"); a session that merely survived the change does not,
   since `ufw enable` keeps established sessions while locking out new ones.

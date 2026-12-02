@@ -486,7 +486,8 @@ func (w *wizard) recovery(ctx context.Context) error {
 	}
 
 	if (w.opts.GOOS == "linux" || w.opts.GOOS == "darwin") && w.cur.LocalBlockRecovery {
-		p.explain(p.t("lbf_explain", max(1, w.cur.LocalBlockRulesGraceSec/60)))
+		grace := max(1, w.cur.LocalBlockRulesGraceSec/60)
+		p.explain(p.t("lbf_explain", grace, grace))
 		if _, err := w.yesNo("local_block_undo_firewall", p.t("lbf_q"), w.cur.LocalBlockUndoFirewall, ptr(false)); err != nil {
 			return err
 		}

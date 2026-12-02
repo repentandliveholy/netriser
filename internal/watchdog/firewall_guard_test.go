@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -23,6 +24,8 @@ type guardMockEngine struct {
 	clients     []netengine.ClientConn
 	logins      []netengine.Login
 	disabledAll []string
+	closedWhere string // PortClosedToAll's answer: "" admits some source
+	walls       []string
 }
 
 func (m *guardMockEngine) ProbeLocal(ctx context.Context, ip string, ports []int, timeout time.Duration) ([]netengine.PortProbe, error) {
@@ -53,6 +56,12 @@ func (m *guardMockEngine) RecentLogins(ctx context.Context, since time.Time) ([]
 	}
 	return out, nil
 }
+
+func (m *guardMockEngine) PortClosedToAll(ctx context.Context, port int) (string, error) {
+	return m.closedWhere, nil
+}
+
+func (m *guardMockEngine) WarnUsers(ctx context.Context, msg string) { m.walls = append(m.walls, msg) }
 
 func (m *guardMockEngine) FirewallFrontends() []string {
 	return []string{"ufw (ufw status shows /etc/ufw/user*.rules)"}
@@ -426,5 +435,55 @@ func TestDisableRecordsWhatWasPutBack(t *testing.T) {
 	state, _ := w.stateMgr.LoadState()
 	if len(state.DisabledComponents) != 1 || state.DisabledComponents[0].PutBack != "sha256:open" || state.DisabledComponents[0].Image != "sha256:changed" {
 		t.Fatalf("record %+v", state.DisabledComponents)
+	}
+}
+
+// The accident: ufw now admits SSH from nowhere (no allow rule left), with
+// the default settings. Everyone logged in is warned at once; nothing is
+// touched while the administrator's session is alive; once it is gone and
+// nobody got in for local_block_rules_grace_sec, the rules are put back.
+func TestClosedToAllIsWarnedAndUndoneByDefault(t *testing.T) {
+	w, eng, _, clock, logFile := setupGuard(t)
+	if state, _ := w.stateMgr.LoadState(); !slices.Contains(state.PortsAdmitted, 22) {
+		t.Fatalf("port 22 open to all not recorded as admitted: %+v", state.PortsAdmitted)
+	}
+	eng.comps[0].Image = "sha256:closed"
+	eng.probe = "restricted"
+	eng.closedWhere = "iptables-nft:filter"
+	eng.clients = []netengine.ClientConn{{Port: 22, Peer: "203.0.113.7", Idle: 2 * time.Second}}
+	runChecks(w, clock, 12, 10*time.Minute) // two hours, session alive
+	if len(eng.disabledAll) != 0 {
+		t.Fatalf("changed the rules under a live session: %v", eng.disabledAll)
+	}
+	if len(eng.walls) != 1 || !strings.Contains(eng.walls[0], "port 22 (iptables-nft:filter)") || !strings.Contains(eng.walls[0], "from NOWHERE") {
+		t.Fatalf("logged-in users not warned once: %q", eng.walls)
+	}
+	if scan, _ := w.ScanBlockers(context.Background()); scan.ClosedToAll == "" || len(scan.Candidates) != 1 {
+		t.Fatalf("nr blockers does not show the lockout: %+v", scan)
+	}
+	eng.clients = nil
+	runChecks(w, clock, 3, 10*time.Minute)
+	if strings.Join(eng.disabledAll, ",") != "iptables-nft:filter" {
+		t.Fatalf("lockout not undone after the session ended: %v", eng.disabledAll)
+	}
+	log := logText(t, logFile)
+	if strings.Count(log, "from no source at all; no new SSH or RDP session") != 1 || !strings.Contains(log, "undoing the firewall change iptables-nft:filter (the rules admit port 22") {
+		t.Fatalf("log:\n%s", log)
+	}
+}
+
+// A port the rules never admitted from anywhere while the host worked (SSH
+// reached only another way) is no lockout when the rules change later.
+func TestClosedFromTheStartIsNotALockout(t *testing.T) {
+	w, eng, _, clock, _ := setupGuard(t)
+	state, _ := w.stateMgr.LoadState()
+	state.PortsAdmitted = nil
+	_ = w.stateMgr.SaveState(state)
+	eng.probe = "restricted"
+	eng.closedWhere = "iptables-nft:filter"
+	eng.comps[0].Image = "sha256:other-change"
+	runChecks(w, clock, 12, 30*time.Minute)
+	if len(eng.disabledAll) != 0 || len(eng.walls) != 0 {
+		t.Fatalf("disabled %v, warned %q", eng.disabledAll, eng.walls)
 	}
 }

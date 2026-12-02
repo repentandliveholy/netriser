@@ -71,7 +71,7 @@ func (w *Watchdog) localAccess(ctx context.Context, be netengine.BlockerEngine, 
 		return res
 	}
 	for _, p := range probes {
-		if !p.OK && !slices.Contains(okPorts, p.Port) {
+		if !p.OK && !p.Restricted && !slices.Contains(okPorts, p.Port) {
 			res.Unproven = append(res.Unproven, p)
 			continue
 		}
@@ -88,8 +88,9 @@ func needsHistory(be netengine.BlockerEngine) bool {
 
 // checkLocalBlock runs in every check. When the host cannot connect to its
 // own listening access ports in localBlockChecks checks in a row, it disables
-// the services and drivers that appeared since the host last worked. It
-// reports whether that restored access, which ends the check cycle.
+// the services and drivers that appeared since the host last worked; firewall
+// changes only as firewall_guard.go allows. It reports whether that restored
+// access, which ends the check cycle.
 func (w *Watchdog) checkLocalBlock(ctx context.Context, baseline netengine.Baseline, healthy bool, report *CheckReport) bool {
 	be, ok := w.blockerEngine()
 	if !ok || !w.cfg.LocalBlockRecovery {
@@ -109,7 +110,7 @@ func (w *Watchdog) checkLocalBlock(ctx context.Context, baseline netengine.Basel
 	if needsHistory(be) {
 		added := false
 		for _, p := range res.Probes {
-			if p.OK && !slices.Contains(state.LocalPortsOK, p.Port) {
+			if (p.OK || p.Restricted) && !slices.Contains(state.LocalPortsOK, p.Port) {
 				state.LocalPortsOK = append(state.LocalPortsOK, p.Port)
 				added = true
 			}
@@ -118,15 +119,34 @@ func (w *Watchdog) checkLocalBlock(ctx context.Context, baseline netengine.Basel
 			_ = w.stateMgr.SaveState(state)
 		}
 	}
-	if !res.Blocked() {
-		if state.LocalBlockCount > 0 || state.LocalBlockActed {
-			w.logger.Info("Local access restored: this host accepts connections to its own ports again (%s).", res.Summary())
+	// Only the firewall rules turn the probe away (it passes when exempted):
+	// a block only if those rules changed since the host last worked.
+	// That is a block only when local_block_undo_firewall lets recovery act
+	// on it; otherwise the rules are reported and left alone.
+	rulesBlock := false
+	if !res.Blocked() && len(res.Restricted()) > 0 {
+		since := state.LocalBlockSince
+		if since.IsZero() {
+			since = now
+		}
+		rulesBlock = w.cfg.LocalBlockUndoFirewall && w.restrictionChanged(ctx, be, since)
+		if !rulesBlock {
+			w.noteRestricted(res)
+		}
+	}
+	if !res.Blocked() && !rulesBlock {
+		if state.LocalBlockCount > 0 || state.LocalBlockActed || state.LocalBlockHeld != "" || !state.LocalBlockRetryAt.IsZero() {
+			if state.LocalBlockCount > 0 || state.LocalBlockActed {
+				w.logger.Info("Local access restored: this host accepts connections to its own ports again (%s).", res.Summary())
+			}
 			state.LocalBlockCount, state.LocalBlockSince, state.LocalBlockActed = 0, time.Time{}, false
+			state.LocalBlockRetryAt, state.LocalBlockHeld = time.Time{}, ""
 			_ = w.stateMgr.SaveState(state)
 		}
 		if healthy && res.Tested() {
 			w.refreshSnapshot(ctx, be)
 		}
+		w.remindDivergence()
 		return false
 	}
 
@@ -134,9 +154,13 @@ func (w *Watchdog) checkLocalBlock(ctx context.Context, baseline netengine.Basel
 	state.LocalBlockCount++
 	if state.LocalBlockCount == 1 {
 		state.LocalBlockSince = w.clock.Now()
-		w.logger.Warn("Local access check FAILED: this host cannot connect to its own listening port(s) on %s (%s). Something on the host itself is blocking connections, for example a firewall driver.", res.Address, res.Summary())
+		if res.Blocked() {
+			w.logger.Warn("Local access check FAILED: this host cannot connect to its own listening port(s) on %s (%s). Something on the host itself is blocking connections, for example a firewall driver.", res.Address, res.Summary())
+		} else {
+			w.logger.Warn("Local access check: port(s) on %s are turned away by firewall rules that changed since the host last worked (%s; the self-probe passes when exempted from the rules). Either access was restricted on purpose or the change cut the host off; NetRiser looks for clients still getting in before doing anything.", res.Address, res.Summary())
+		}
 	}
-	act := state.LocalBlockCount >= localBlockChecks && !state.LocalBlockActed
+	act := state.LocalBlockCount >= localBlockChecks && !state.LocalBlockActed && !w.clock.Now().Before(state.LocalBlockRetryAt)
 	if act {
 		state.LocalBlockActed = true
 	}
@@ -149,6 +173,10 @@ func (w *Watchdog) checkLocalBlock(ctx context.Context, baseline netengine.Basel
 		w.logger.Warn("Local block: the services and drivers could not be examined: %v. Recording only.", err)
 		return false
 	}
+	if !res.Blocked() {
+		// Nothing below the rules blocks: only firewall changes can be the cause.
+		blockers = slices.DeleteFunc(blockers, func(b netengine.Blocker) bool { return !b.FirewallChange() })
+	}
 	if len(blockers) == 0 {
 		if snapTime.IsZero() || w.cfg.LocalBlockUntrustedDrivers {
 			w.logger.Warn("Local block: nothing (service, driver, firewall rules) is new since this host last worked (%s), and no loaded driver or kernel module lacks a trusted signature. Nothing was disabled; restarting will not help if the cause loads again at startup.", snapshotLabel(snapTime))
@@ -157,11 +185,40 @@ func (w *Watchdog) checkLocalBlock(ctx context.Context, baseline netengine.Basel
 		}
 		return false
 	}
+	// Is the host really cut off? Real clients getting in say it is not.
+	if evidence, login := w.realAccess(ctx, be, state.LocalBlockSince, failingPorts(res, w.cfg.AccessPorts)); evidence != "" {
+		if login && !res.Blocked() {
+			w.acceptFirewall(ctx, be, blockers, evidence+": a new connection got through these rules")
+			return false
+		}
+		for i := range blockers {
+			blockers[i].Held = "real clients still get in (" + evidence + "), so the failed self-probe is not a lockout; looked at again in 10 minutes"
+		}
+		w.holdBlock(blockers, res.Blocked())
+		return false
+	}
+	blockers, held := w.guardFirewall(blockers, state.LocalBlockSince)
+	if len(held) > 0 {
+		w.holdBlock(held, res.Blocked())
+	}
+	if len(blockers) == 0 {
+		return false
+	}
 	if w.cfg.ObservationMode {
 		w.logger.Warn("[Observation] Local block: NetRiser would disable %s.", describeBlockers(blockers))
 		return false
 	}
 
+	var firewall []string
+	for _, b := range blockers {
+		if b.FirewallChange() {
+			firewall = append(firewall, b.Name)
+		}
+	}
+	if len(firewall) > 0 {
+		w.logger.Recovery("Local block: undoing the firewall change %s (local_block_undo_firewall: true): the block began %s and lasted at least local_block_rules_grace_sec (%d s) with no client connecting or logging in.",
+			strings.Join(firewall, ", "), state.LocalBlockSince.Local().Format("2006-01-02 15:04"), w.cfg.LocalBlockRulesGraceSec)
+	}
 	w.logger.Recovery("Local block: disabling %s.", describeBlockers(blockers))
 	actions := w.DisableBlockers(ctx, blockers)
 	report.ActionsTaken = append(report.ActionsTaken, actions...)
@@ -170,17 +227,33 @@ func (w *Watchdog) checkLocalBlock(ctx context.Context, baseline netengine.Basel
 		return false
 	}
 	after := w.localAccess(ctx, be, baseline.IP, state.LocalPortsOK)
-	if !after.Blocked() {
+	if !after.Blocked() && (res.Blocked() || len(after.Restricted()) == 0) {
 		w.logger.Recovery("Local access RESTORED by disabling %s (%s). Undo: nr blockers restore all", blockerNames(blockers), after.Summary())
 		report.Remediated = true
 		if fresh, _ := w.stateMgr.LoadState(); fresh != nil {
 			fresh.LocalBlockCount, fresh.LocalBlockSince, fresh.LocalBlockActed = 0, time.Time{}, false
+			fresh.LocalBlockRetryAt, fresh.LocalBlockHeld = time.Time{}, ""
 			_ = w.stateMgr.SaveState(fresh)
 		}
 		return true
 	}
+	if len(held) > 0 {
+		w.logger.Warn("Local block remains (%s); the held firewall change %s is looked at again later. No restart: it would not undo rules.", after.Summary(), blockerNames(held))
+		return false
+	}
 	w.rebootForBlockers(ctx, report)
 	return false
+}
+
+// noteRestricted logs, once per distinct result, that ports admit only some
+// sources by the firewall's design.
+func (w *Watchdog) noteRestricted(res netengine.LocalAccessResult) {
+	note := fmt.Sprint(res.Restricted())
+	if note == w.restrictedNote {
+		return
+	}
+	w.restrictedNote = note
+	w.logger.Info("Local access: port(s) %v turn away the self-probe's address 198.18.231.2 but accept it when it is exempted from the firewall rules: the rules admit some sources only, and they are as they were while the host worked (or accepted as deliberate). Not a block.", res.Restricted())
 }
 
 // restartCommand is how the user restarts this system.
@@ -271,6 +344,9 @@ func (w *Watchdog) findBlockers(ctx context.Context, be netengine.BlockerEngine,
 	policy := netengine.BlockerPolicy{Snapshot: snap, KnownGoodBefore: since.Add(-knownGoodMargin), Protected: w.protectedComponents()}
 	sigs := map[string]netengine.Signature{}
 	blockers, err := selectBlockers(ctx, be, comps, policy, sigs)
+	if state, _ := w.stateMgr.LoadStateReadOnly(); state != nil && err == nil {
+		blockers = dropAccepted(blockers, state.AcceptedFirewall)
+	}
 	if err == nil && len(blockers) == 0 && snap != nil && w.cfg.LocalBlockUntrustedDrivers {
 		policy.Snapshot = nil
 		blockers, err = selectBlockers(ctx, be, comps, policy, sigs)
@@ -353,6 +429,13 @@ func (w *Watchdog) DisableBlockers(ctx context.Context, blockers []netengine.Blo
 			state.DisabledComponents = append(state.DisabledComponents, d)
 		}
 	}
+	var replaced []string
+	for _, b := range blockers {
+		if b.Kind == netengine.KindRules && slices.ContainsFunc(done, func(d DisabledComponent) bool { return d.Name == b.Name }) {
+			replaced = append(replaced, b.Name)
+		}
+	}
+	w.recordDivergence(ctx, be, state, replaced)
 	if err := w.stateMgr.SaveState(state); err != nil {
 		w.logger.Error("Could not record the disabled components (%v); restore them with: sc config <name> start= demand", err)
 	}
@@ -388,6 +471,7 @@ func (w *Watchdog) RestoreBlockers(ctx context.Context, names []string) ([]neten
 		if a.Status != netengine.ActionExecuted {
 			keep = append(keep, d)
 		} else {
+			state.FirewallDiverged = slices.DeleteFunc(state.FirewallDiverged, func(f FirewallDivergence) bool { return strings.EqualFold(f.Name, d.Name) })
 			if runtime.GOOS == "windows" {
 				w.logger.Info("Restored %s to %s start (nr blockers restore).", d.Name, netengine.StartName(d.PreviousStart))
 			} else {
@@ -418,14 +502,26 @@ type BlockerScan struct {
 	Disabled   []DisabledComponent         `json:"disabled"`
 	Enabled    bool                        `json:"local_block_recovery"`
 	Untrusted  bool                        `json:"local_block_untrusted_drivers"`
+	// UndoFirewall is local_block_undo_firewall, RulesGraceSec
+	// local_block_rules_grace_sec.
+	UndoFirewall  bool `json:"local_block_undo_firewall"`
+	RulesGraceSec int  `json:"local_block_rules_grace_sec"`
+	// RealAccess describes a client that connected or logged in lately
+	// (since the block began), if any: the host is not cut off.
+	RealAccess string               `json:"real_access,omitempty"`
+	Accepted   []AcceptedFirewall   `json:"accepted_firewall,omitempty"`
+	Diverged   []FirewallDivergence `json:"firewall_diverged,omitempty"`
 }
 
 // ScanBlockers tests local access and lists what recovery would disable now,
 // without changing anything.
 func (w *Watchdog) ScanBlockers(ctx context.Context) (*BlockerScan, error) {
-	scan := &BlockerScan{Enabled: w.cfg.LocalBlockRecovery, Untrusted: w.cfg.LocalBlockUntrustedDrivers}
+	scan := &BlockerScan{Enabled: w.cfg.LocalBlockRecovery, Untrusted: w.cfg.LocalBlockUntrustedDrivers,
+		UndoFirewall: w.cfg.LocalBlockUndoFirewall, RulesGraceSec: w.cfg.LocalBlockRulesGraceSec}
 	if state, _ := w.stateMgr.LoadStateReadOnly(); state != nil {
 		scan.Disabled = state.DisabledComponents
+		scan.Accepted = state.AcceptedFirewall
+		scan.Diverged = state.FirewallDiverged
 	}
 	be, ok := w.engine.(netengine.BlockerEngine)
 	if !ok {
@@ -443,8 +539,22 @@ func (w *Watchdog) ScanBlockers(ctx context.Context) (*BlockerScan, error) {
 		since = state.LocalBlockSince
 	}
 	blockers, snapTime, err := w.findBlockers(ctx, be, since)
+	if !scan.Access.Blocked() && len(scan.Access.Restricted()) > 0 {
+		blockers = slices.DeleteFunc(blockers, func(b netengine.Blocker) bool { return !b.FirewallChange() })
+	}
+	var blockSince time.Time
+	if state, _ := w.stateMgr.LoadStateReadOnly(); state != nil {
+		blockSince = state.LocalBlockSince
+	}
+	scan.RealAccess, _ = w.realAccess(ctx, be, blockSince, failingPorts(scan.Access, w.cfg.AccessPorts))
+	act, held := w.guardFirewall(blockers, blockSince)
 	scan.Snapshot = snapTime
-	scan.Candidates = blockers
+	scan.Candidates = append(act, held...)
+	if scan.RealAccess != "" {
+		for i := range scan.Candidates {
+			scan.Candidates[i].Held = "real clients get in (" + scan.RealAccess + ")"
+		}
+	}
 	return scan, err
 }
 
@@ -469,15 +579,24 @@ func (w *Watchdog) loadSnapshot() *netengine.ComponentSnapshot {
 // refreshSnapshot records the components of a working host, at most once
 // per snapshotRefresh.
 func (w *Watchdog) refreshSnapshot(ctx context.Context, be netengine.BlockerEngine) {
+	w.refreshSnapshotNow(ctx, be, false)
+}
+
+// refreshSnapshotNow is refreshSnapshot; force takes the snapshot even if
+// the last one is recent.
+func (w *Watchdog) refreshSnapshotNow(ctx context.Context, be netengine.BlockerEngine, force bool) {
 	snap := w.loadSnapshot()
 	now := w.clock.Now()
-	if snap != nil && now.Sub(snap.TakenAt) < snapshotRefresh && !snap.TakenAt.After(now) {
+	if !force && snap != nil && now.Sub(snap.TakenAt) < snapshotRefresh && !snap.TakenAt.After(now) {
 		return
 	}
 	comps, err := be.Components(ctx)
 	if err != nil {
 		w.logger.Warn("Working-state snapshot not updated: %v", err)
 		return
+	}
+	if state, _ := w.stateMgr.LoadState(); state != nil && w.pruneFirewallRecords(state, comps) {
+		_ = w.stateMgr.SaveState(state)
 	}
 	if saver, ok := be.(netengine.WorkingStateSaver); ok {
 		if err := saver.SaveWorkingState(ctx, now); err != nil {

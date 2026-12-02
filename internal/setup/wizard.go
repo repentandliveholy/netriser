@@ -485,6 +485,13 @@ func (w *wizard) recovery(ctx context.Context) error {
 		}
 	}
 
+	if (w.opts.GOOS == "linux" || w.opts.GOOS == "darwin") && w.cur.LocalBlockRecovery {
+		p.explain(p.t("lbf_explain", max(1, w.cur.LocalBlockRulesGraceSec/60)))
+		if _, err := w.yesNo("local_block_undo_firewall", p.t("lbf_q"), w.cur.LocalBlockUndoFirewall, ptr(false)); err != nil {
+			return err
+		}
+	}
+
 	if !w.explicit("management_interface") {
 		p.explain(p.t("uplink_explain"))
 		if iface, gateway := w.opts.Uplink(ctx, w.cur); iface != "" {
@@ -546,7 +553,7 @@ func (w *wizard) updates() error {
 var summaryOrder = []string{
 	"language", "observation_mode", "canary_targets", "full_tunnel",
 	"allowed_default_interfaces", "allow_vpn_bypass", "mesh_canaries", "overlays", "allow_route_sanitation",
-	"allow_service_quarantine", "allow_network_restart", "allow_dns_recovery", "local_block_untrusted_drivers",
+	"allow_service_quarantine", "allow_network_restart", "allow_dns_recovery", "local_block_untrusted_drivers", "local_block_undo_firewall",
 	"management_interface", "enable_reboot", "reboot_min_outage_sec", "auto_update", "update_url",
 }
 

@@ -1,5 +1,51 @@
 # Changelog
 
+## 1.3.7 (not released yet)
+
+Local block recovery no longer reverts an administrator's firewall change
+- Incident (Ubuntu VPS, iptables-nft + ufw): SSH was restricted to a few
+  addresses and the mesh interfaces. The self-probe comes from 198.18.231.2,
+  which the allowlist rightly dropped; NetRiser counted that as a block and
+  put back the old world-open `filter` table twice, then logged "Local
+  access RESTORED". The kernel rules admitted everyone while `ufw status`
+  showed the allowlist.
+- Linux: a failed port is tried again with a rule admitting only the probe
+  on `nrprobe0` (comment `netriser-probe`) at the top of each input and
+  output base chain; inserted for those seconds only, removed afterwards,
+  ignored in fingerprints and working copies. A port that passes then is
+  "restricted by firewall rules": not a block unless the rules changed.
+- Before disabling anything, recovery checks whether the host is really cut
+  off: an SSH login since the probe began failing (sshd in the journal), or
+  a connection to a failing access port that is still sending (`ss -ti`),
+  means people get in. Then nothing is disabled (firewall rules, kernel
+  modules or services), the hold is logged once and shown in `nr status`
+  ("Local Block Held") and `nr blockers` ("Real clients"), and it is looked
+  at again every 10 minutes. Linux; macOS and Windows have no such evidence.
+- Firewall changes (rulesets, services that load rules; Linux and macOS) are
+  only reported by default; `nr blockers disable` undoes them on request.
+  New setting `local_block_undo_firewall` (default false; asked by `nr
+  setup`): true undoes one after the block lasted `local_block_rules_grace_sec`
+  (new, default 3600) with nobody connecting or logging in. A login after a
+  change that only turns the probe away accepts it as deliberate; a session
+  that merely survives the change holds it but does not accept it (`ufw
+  enable` keeps established sessions), so a real lockout is still undone
+  once that session ends.
+- When a ruleset is replaced, `nr status`, `nr blockers` and a daily log line
+  say "FIREWALL DIFFERS" (the live rules differ from ufw/firewalld/pf.conf)
+  until `nr blockers restore` or the rules change again.
+- Kernel modules, Windows drivers and services, with nobody getting in:
+  unchanged (second check).
+
+Self-probe reliability (Linux, macOS)
+- Intermittent timeouts with SSH open: the veth pair now gets explicit MAC
+  addresses (udev's `MACAddressPolicy=persistent` could replace the random
+  one after NetRiser read it, and SYNs to the old MAC were dropped), the host
+  side's MAC is read again before each retransmission and learned from its
+  ARP requests, probes of different NetRiser processes (`nr blockers`, the
+  service) no longer delete each other's pair (lock file
+  `/run/netriser-probe.lock`), and a receive timeout under a microsecond no
+  longer means "wait forever".
+
 ## 1.3.6
 
 Local block recovery on Linux and macOS

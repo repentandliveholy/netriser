@@ -33,6 +33,7 @@ type Watchdog struct {
 	// lastLocalCheck is when that check last ran.
 	dial           netengine.DialFunc
 	probeErr       string // last self-probe error logged
+	restrictedNote string // last "restricted by firewall rules" note logged
 	lastLocalCheck time.Time
 }
 
@@ -996,6 +997,13 @@ type StatusReport struct {
 	AccessOK              bool                         `json:"access_ok,omitempty"`
 	LocalAccess           *netengine.LocalAccessResult `json:"local_access,omitempty"`
 	DisabledComponents    []DisabledComponent          `json:"disabled_components,omitempty"`
+	// FirewallHeld: what local block recovery leaves in place for now (a
+	// firewall change, or anything while real clients still get in), and why. FirewallDiverged: rulesets NetRiser replaced, which
+	// the firewall tools do not show. AcceptedFirewall: changes accepted as
+	// deliberate.
+	FirewallHeld     string               `json:"firewall_held,omitempty"`
+	FirewallDiverged []FirewallDivergence `json:"firewall_diverged,omitempty"`
+	AcceptedFirewall []AcceptedFirewall   `json:"accepted_firewall,omitempty"`
 	// LocalBlockRecovery is shown where it runs (nil elsewhere).
 	LocalBlockRecovery  *LocalBlockSettings       `json:"local_block_recovery,omitempty"`
 	ObservationMode     bool                      `json:"observation_mode"`
@@ -1030,10 +1038,14 @@ func (w *Watchdog) StatusReport(ctx context.Context) (*StatusReport, error) {
 	fails := 0
 	var quarantined []ServiceQuarantineRecord
 	var disabled []DisabledComponent
+	var held string
+	var diverged []FirewallDivergence
+	var accepted []AcceptedFirewall
 	if state != nil {
 		fails = state.FailCount
 		quarantined = state.QuarantinedServices
 		disabled = state.DisabledComponents
+		held, diverged, accepted = state.LocalBlockHeld, state.FirewallDiverged, state.AcceptedFirewall
 	}
 
 	canaryRes := w.checker.CheckDetailed(ctx)
@@ -1093,6 +1105,9 @@ func (w *Watchdog) StatusReport(ctx context.Context) (*StatusReport, error) {
 		QuarantinedServices:   quarantined,
 		LocalAccess:           local,
 		DisabledComponents:    disabled,
+		FirewallHeld:          held,
+		FirewallDiverged:      diverged,
+		AcceptedFirewall:      accepted,
 		LocalBlockRecovery:    lbr,
 		CanaryResults:         canaryRes,
 		Errors:                errs,
@@ -1155,11 +1170,27 @@ func (w *Watchdog) Status(ctx context.Context) string {
 		}
 	}
 	if rep.LocalAccess != nil {
-		if rep.LocalAccess.Blocked() {
+		switch {
+		case rep.LocalAccess.Blocked():
 			buf.WriteString(fmt.Sprintf("Local Access:         BLOCKED (%s): something on this host blocks connections; see nr blockers\n", rep.LocalAccess.Summary()))
-		} else {
+		case len(rep.LocalAccess.Restricted()) > 0:
+			buf.WriteString(fmt.Sprintf("Local Access:         ok (%s): the firewall admits some sources only; the self-probe passes when exempted\n", rep.LocalAccess.Summary()))
+		default:
 			buf.WriteString(fmt.Sprintf("Local Access:         ok (%s)\n", rep.LocalAccess.Summary()))
 		}
+	}
+	if rep.FirewallHeld != "" {
+		buf.WriteString(fmt.Sprintf("Local Block Held:     %s (disable now: nr blockers disable)\n", rep.FirewallHeld))
+	}
+	for _, d := range rep.FirewallDiverged {
+		line := fmt.Sprintf("FIREWALL DIFFERS:     %s was replaced by NetRiser on %s; the live rules differ from the saved configuration", d.Name, d.At.Local().Format("2006-01-02 15:04"))
+		if len(d.Frontends) > 0 {
+			line += " (" + strings.Join(d.Frontends, "; ") + ")"
+		}
+		buf.WriteString(line + ". Put them back: nr blockers restore " + d.Name + "\n")
+	}
+	for _, a := range rep.AcceptedFirewall {
+		buf.WriteString(fmt.Sprintf("Firewall Accepted:    %s since %s (%s)\n", a.Name, a.At.Local().Format("2006-01-02 15:04"), a.Reason))
 	}
 	if len(rep.DisabledComponents) > 0 {
 		var names []string

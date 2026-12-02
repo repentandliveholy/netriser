@@ -29,6 +29,13 @@ var (
 
 const probePrefixLen = 30
 
+// Names of the Linux veth pair (selfprobe_linux.go); the exemption rules
+// (linux_probe_exempt.go) match the host side.
+const (
+	linuxProbeHostName = "nrprobe0"
+	linuxProbePeerName = "nrprobe1"
+)
+
 // rawLink sends and receives Ethernet frames on the peer side of the pair.
 type rawLink interface {
 	// ReadFrame returns the next frame, or os.ErrDeadlineExceeded at the
@@ -48,8 +55,11 @@ type probeState struct {
 
 // runSelfProbe sends a SYN to target on each port through link and waits
 // for the answers. peerMAC is the MAC of the driven side, hostMAC that of the
-// host side.
-func runSelfProbe(ctx context.Context, link rawLink, peerMAC, hostMAC net.HardwareAddr, target net.IP, ports []int, timeout time.Duration) []PortProbe {
+// host side. hostNow, when not nil, reads the host side's MAC again before
+// each retransmission: udev (MACAddressPolicy=persistent) may replace the
+// random MAC of a new veth a moment after it was read, and a SYN sent to the
+// old one is dropped as addressed to another host.
+func runSelfProbe(ctx context.Context, link rawLink, peerMAC, hostMAC net.HardwareAddr, hostNow func() net.HardwareAddr, target net.IP, ports []int, timeout time.Duration) []PortProbe {
 	target = target.To4()
 	states := map[uint16]*probeState{}
 	var order []*probeState
@@ -60,6 +70,11 @@ func runSelfProbe(ctx context.Context, link rawLink, peerMAC, hostMAC net.Hardwa
 		order = append(order, st)
 	}
 	send := func() {
+		if hostNow != nil {
+			if mac := hostNow(); len(mac) == 6 {
+				hostMAC = mac
+			}
+		}
 		for _, st := range order {
 			if !st.done {
 				_ = link.WriteFrame(buildTCP(peerMAC, hostMAC, probePeerIP, target, st.srcPort, uint16(st.port), st.seq, 0, tcpSYN, true))
@@ -88,7 +103,9 @@ func runSelfProbe(ctx context.Context, link rawLink, peerMAC, hostMAC net.Hardwa
 			}
 			break
 		}
-		handleProbeFrame(link, frame, peerMAC, target, states)
+		if mac := handleProbeFrame(link, frame, peerMAC, target, states); mac != nil {
+			hostMAC = mac
+		}
 	}
 	out := make([]PortProbe, 0, len(order))
 	for _, st := range order {
@@ -111,33 +128,36 @@ func remaining(sts []*probeState) int {
 	return n
 }
 
-func handleProbeFrame(link rawLink, frame []byte, peerMAC net.HardwareAddr, target net.IP, states map[uint16]*probeState) {
+// handleProbeFrame processes one frame from the host side. It returns the
+// host side's MAC when the frame shows it (an ARP request from the host).
+func handleProbeFrame(link rawLink, frame []byte, peerMAC net.HardwareAddr, target net.IP, states map[uint16]*probeState) net.HardwareAddr {
 	if len(frame) < 14 || net.HardwareAddr(frame[6:12]).String() == peerMAC.String() {
-		return // too short, or our own frame seen on the way out
+		return nil // too short, or our own frame seen on the way out
 	}
 	switch binary.BigEndian.Uint16(frame[12:14]) {
 	case 0x0806:
 		if reply := arpReply(frame, peerMAC, probePeerIP); reply != nil {
 			_ = link.WriteFrame(reply)
+			return append(net.HardwareAddr(nil), frame[22:28]...)
 		}
 	case 0x0800:
 		ip := frame[14:]
 		if len(ip) < 20 || ip[0]>>4 != 4 {
-			return
+			return nil
 		}
 		ihl := int(ip[0]&0x0f) * 4
 		if len(ip) < ihl || !net.IP(ip[16:20]).Equal(probePeerIP) {
-			return
+			return nil
 		}
 		switch ip[9] {
 		case 6:
 			tcp := ip[ihl:]
 			if len(tcp) < 20 || !net.IP(ip[12:16]).Equal(target) {
-				return
+				return nil
 			}
 			st := states[binary.BigEndian.Uint16(tcp[2:4])]
 			if st == nil || st.done || int(binary.BigEndian.Uint16(tcp[0:2])) != st.port {
-				return
+				return nil
 			}
 			flags := tcp[13]
 			switch {
@@ -153,20 +173,21 @@ func handleProbeFrame(link rawLink, frame []byte, peerMAC net.HardwareAddr, targ
 			icmp := ip[ihl:]
 			// Destination unreachable carrying our SYN's IP header and ports.
 			if len(icmp) < 8+20+4 || icmp[0] != 3 {
-				return
+				return nil
 			}
 			inner := icmp[8:]
 			innerLen := int(inner[0]&0x0f) * 4
 			if len(inner) < innerLen+4 || inner[9] != 6 {
-				return
+				return nil
 			}
 			st := states[binary.BigEndian.Uint16(inner[innerLen:innerLen+2])]
 			if st == nil || st.done {
-				return
+				return nil
 			}
 			st.done, st.res.Error = true, fmt.Sprintf("rejected (icmp code %d)", icmp[1])
 		}
 	}
+	return nil
 }
 
 const (

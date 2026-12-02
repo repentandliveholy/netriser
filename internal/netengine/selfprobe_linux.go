@@ -17,8 +17,8 @@ import (
 
 // The temporary veth pair of the self-probe (see selfprobe.go).
 const (
-	linuxProbeHost = "nrprobe0"
-	linuxProbePeer = "nrprobe1"
+	linuxProbeHost = linuxProbeHostName
+	linuxProbePeer = linuxProbePeerName
 	// linuxProbeRulePref places the probe's routing rule before every other
 	// rule but the local table (0).
 	linuxProbeRulePref = "1"
@@ -38,6 +38,9 @@ func (e *LinuxEngine) ProbeLocal(ctx context.Context, ip string, ports []int, ti
 	}
 	probeMu.Lock()
 	defer probeMu.Unlock()
+	// Another NetRiser process (nr blockers, nr status) would delete this
+	// pair as its own leftover.
+	defer lockProbe(ctx)()
 	ipCmd := func(c context.Context, args ...string) error {
 		out, err := e.run(c, 10*time.Second, "ip", args...)
 		if err != nil {
@@ -58,7 +61,9 @@ func (e *LinuxEngine) ProbeLocal(ctx context.Context, ip string, ports []int, ti
 		_ = ipCmd(c, "link", "del", linuxProbeHost)
 	}
 	cleanup()
-	if err := ipCmd(ctx, "link", "add", linuxProbeHost, "type", "veth", "peer", "name", linuxProbePeer); err != nil {
+	// Explicit addresses: udev leaves them alone, while it may replace the
+	// random MAC of a new veth (MACAddressPolicy=persistent) after it was read.
+	if err := ipCmd(ctx, "link", "add", linuxProbeHost, "address", randomMAC().String(), "type", "veth", "peer", "name", linuxProbePeer, "address", randomMAC().String()); err != nil {
 		return nil, err
 	}
 	defer cleanup()
@@ -92,7 +97,11 @@ func (e *LinuxEngine) ProbeLocal(ctx context.Context, ip string, ports []int, ti
 	}
 	defer link.Close()
 	waitOperUp(linuxProbeHost, 2*time.Second)
-	return runSelfProbe(ctx, link, peerIf.HardwareAddr, hostIf.HardwareAddr, target, ports, timeout), nil
+	// A port the firewall rules turn the probe's address away from is tried
+	// again with the probe exempted (linux_probe_exempt.go).
+	return e.probeWithExemption(ctx, ports, func(ports []int) []PortProbe {
+		return runSelfProbe(ctx, link, peerIf.HardwareAddr, hostIf.HardwareAddr, interfaceMAC(linuxProbeHost), target, ports, timeout)
+	}), nil
 }
 
 func waitOperUp(ifc string, max time.Duration) {
@@ -134,6 +143,9 @@ func (l *packetLink) ReadFrame(deadline time.Time) ([]byte, error) {
 			return nil, os.ErrDeadlineExceeded
 		}
 		tv := unix.NsecToTimeval(d.Nanoseconds())
+		if tv.Sec == 0 && tv.Usec == 0 {
+			tv.Usec = 1 // zero means no timeout at all
+		}
 		if err := unix.SetsockoptTimeval(l.fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &tv); err != nil {
 			return nil, err
 		}

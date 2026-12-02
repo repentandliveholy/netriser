@@ -152,6 +152,8 @@ func printBlockerScan(scan *watchdog.BlockerScan) {
 		}
 	case scan.Access.Blocked():
 		fmt.Printf("Local access:  BLOCKED on %s (%s): something on this host blocks connections\n", scan.Access.Address, scan.Access.Summary())
+	case len(scan.Access.Restricted()) > 0:
+		fmt.Printf("Local access:  ok on %s (%s): the firewall rules turn away the probe's address 198.18.231.2 but it passes when exempted; they admit some sources only\n", scan.Access.Address, scan.Access.Summary())
 	default:
 		fmt.Printf("Local access:  ok on %s (%s)\n", scan.Access.Address, scan.Access.Summary())
 	}
@@ -175,6 +177,17 @@ func printBlockerScan(scan *watchdog.BlockerScan) {
 		} else {
 			fmt.Println("Rule:          only what is new since then (local_block_untrusted_drivers: false)")
 		}
+	}
+	switch {
+	case !scan.UndoFirewall:
+		fmt.Println("Firewall:      rule changes are reported, never undone automatically (local_block_undo_firewall: false)")
+	case scan.RulesGraceSec == 0:
+		fmt.Println("Firewall:      rule changes are undone at once unless a client is connected or logged in (local_block_undo_firewall: true)")
+	default:
+		fmt.Printf("Firewall:      rule changes are undone only after a block lasts %s with no client connecting or logging in (local_block_undo_firewall: true)\n", time.Duration(scan.RulesGraceSec)*time.Second)
+	}
+	if scan.RealAccess != "" {
+		fmt.Printf("Real clients:  %s; the host is not cut off, nothing is disabled automatically\n", scan.RealAccess)
 	}
 	if !scan.Enabled {
 		fmt.Println("Recovery:      off (local_block_recovery: false); NetRiser only reports")
@@ -202,7 +215,20 @@ func printBlockerScan(scan *watchdog.BlockerScan) {
 			if b.Image != "" && !strings.HasPrefix(b.Image, "sha256:") {
 				fmt.Printf("  %-22s image:  %s\n", "", b.Image)
 			}
+			if b.Held != "" {
+				fmt.Printf("  %-22s held:   automatic recovery leaves it: %s (nr blockers disable undoes it)\n", "", b.Held)
+			}
 		}
+	}
+	for _, a := range scan.Accepted {
+		fmt.Printf("Accepted:      %s since %s, kept as deliberate: %s\n", a.Name, a.At.Local().Format("2006-01-02 15:04"), a.Reason)
+	}
+	for _, d := range scan.Diverged {
+		fmt.Printf("FIREWALL DIFFERS: %s was replaced by NetRiser on %s; the live rules differ from the saved configuration", d.Name, d.At.Local().Format("2006-01-02 15:04"))
+		if len(d.Frontends) > 0 {
+			fmt.Printf(" (%s)", strings.Join(d.Frontends, "; "))
+		}
+		fmt.Printf(". Put them back: nr blockers restore %s\n", d.Name)
 	}
 	if len(scan.Disabled) > 0 {
 		fmt.Println("Disabled by NetRiser (undo: nr blockers restore all):")

@@ -40,6 +40,7 @@ func (e *DarwinEngine) ProbeLocal(ctx context.Context, ip string, ports []int, t
 	}
 	probeMu.Lock()
 	defer probeMu.Unlock()
+	defer lockProbe(ctx)()
 	ifconfig := func(c context.Context, args ...string) error {
 		out, err := e.run(c, 10*time.Second, "/sbin/ifconfig", args...)
 		if err != nil {
@@ -88,7 +89,7 @@ func (e *DarwinEngine) ProbeLocal(ctx context.Context, ip string, ports []int, t
 	if v, err := e.run(ctx, 5*time.Second, "/usr/sbin/sysctl", "-n", "net.inet.ip.check_interface"); err == nil && strings.TrimSpace(v) != "0" {
 		target = probeHostIP
 	}
-	return runSelfProbe(ctx, link, peerIf.HardwareAddr, hostIf.HardwareAddr, target, ports, timeout), nil
+	return runSelfProbe(ctx, link, peerIf.HardwareAddr, hostIf.HardwareAddr, interfaceMAC(darwinProbeHost), target, ports, timeout), nil
 }
 
 // bpfLink reads and writes frames on one interface through /dev/bpf.

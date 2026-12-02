@@ -281,7 +281,8 @@ func (m *proberMockEngine) ProbeLocal(ctx context.Context, ip string, ports []in
 // A port that never accepted the self-probe (a firewall admitting SSH only
 // from elsewhere) is not a block; once it has passed, a failure is.
 func TestLocalBlockNeedsPassedPortOnLinux(t *testing.T) {
-	w, _, base, checker := setupBlockerWatchdog(t)
+	w, cfg, base, checker := setupBlockerWatchdog(t)
+	cfg.LocalBlockUndoFirewall, cfg.LocalBlockRulesGraceSec = true, 0 // the pre-1.3.7 behaviour: rules undone at once
 	engine := &proberMockEngine{blockerMockEngine: base}
 	engine.comps = []netengine.Component{
 		{Name: "nft:inet filter", Kind: netengine.KindRules, Kernel: true, Running: true, Start: netengine.StartAuto, Image: "sha256:aa"},

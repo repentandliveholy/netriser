@@ -128,6 +128,17 @@ type Blocker struct {
 	RestoreBefore time.Time `json:"restore_before,omitempty"`
 	// ReportOnly: shown, never disabled (macOS network extensions).
 	ReportOnly bool `json:"report_only,omitempty"`
+	// Held: why automatic recovery leaves this firewall change in place for
+	// now (see FirewallChange); empty when it may act.
+	Held string `json:"held,omitempty"`
+}
+
+// FirewallChange reports whether a component is a firewall change made on
+// purpose as often as by accident: a ruleset, or a service or daemon that
+// loads one. Automatic recovery undoes these only under the conditions of
+// the watchdog's firewall guard (real clients, saved configuration, grace).
+func (c Component) FirewallChange() bool {
+	return c.Kind == KindRules || (c.Kind == KindUnit && c.Firewall)
 }
 
 // SnapshotEntry is a component seen while the host worked.
@@ -540,6 +551,11 @@ type PortProbe struct {
 	Port  int    `json:"port"`
 	OK    bool   `json:"ok"`
 	Error string `json:"error,omitempty"`
+	// Restricted: the probe's own address was turned away, but with a rule
+	// admitting only the probe (on its virtual interface) it got through. The
+	// packet filter rules admit some sources only (an allowlist, or rules
+	// that drop everything new); nothing below them blocks the port.
+	Restricted bool `json:"restricted,omitempty"`
 }
 
 // LocalAccessResult is the outcome of connecting to the host's own ports.
@@ -555,14 +571,26 @@ type LocalAccessResult struct {
 // Tested reports whether any listening port was tried.
 func (r LocalAccessResult) Tested() bool { return len(r.Probes) > 0 }
 
-// Blocked reports whether a listening port refused its own host.
+// Blocked reports whether a listening port refused its own host, with the
+// probe exempted from the firewall rules where that was possible.
 func (r LocalAccessResult) Blocked() bool {
 	for _, p := range r.Probes {
-		if !p.OK {
+		if !p.OK && !p.Restricted {
 			return true
 		}
 	}
 	return false
+}
+
+// Restricted lists the ports that only the firewall rules turned away.
+func (r LocalAccessResult) Restricted() []int {
+	var out []int
+	for _, p := range r.Probes {
+		if !p.OK && p.Restricted {
+			out = append(out, p.Port)
+		}
+	}
+	return out
 }
 
 // Summary is a short description for logs, e.g. "22 timeout, 3389 ok".
@@ -571,6 +599,8 @@ func (r LocalAccessResult) Summary() string {
 	for _, p := range r.Probes {
 		if p.OK {
 			parts = append(parts, fmt.Sprintf("%d ok", p.Port))
+		} else if p.Restricted {
+			parts = append(parts, fmt.Sprintf("%d restricted by firewall rules", p.Port))
 		} else {
 			parts = append(parts, fmt.Sprintf("%d %s", p.Port, p.Error))
 		}
@@ -726,6 +756,38 @@ func StartName(start int) string {
 // Ethernet pair instead.
 type LocalProber interface {
 	ProbeLocal(ctx context.Context, ip string, ports []int, timeout time.Duration) ([]PortProbe, error)
+}
+
+// ClientConn is an established inbound connection to an access port.
+type ClientConn struct {
+	Port int    `json:"port"`
+	Peer string `json:"peer"`
+	// Idle is the time since the last packet from the client.
+	Idle time.Duration `json:"idle"`
+}
+
+// Login is a successful login (sshd "Accepted ...") from another host.
+type Login struct {
+	User string    `json:"user"`
+	Peer string    `json:"peer"`
+	At   time.Time `json:"at"`
+}
+
+// ClientWatcher shows whether real clients reach this host (Linux): the
+// connections they hold to the access ports and the logins they made. The
+// self-probe comes from an address no one admits on purpose, so its failure
+// alone does not mean the host is cut off; a client whose packets arrived,
+// or who logged in, after the probe began failing proves it is not.
+type ClientWatcher interface {
+	ActiveClients(ctx context.Context, ports []int) ([]ClientConn, error)
+	RecentLogins(ctx context.Context, since time.Time) ([]Login, error)
+}
+
+// FirewallConfig names the firewall tools in use (ufw, firewalld,
+// nftables.conf, iptables-persistent, pf.conf) whose own view shows the
+// saved rules rather than the live ones.
+type FirewallConfig interface {
+	FirewallFrontends() []string
 }
 
 // WorkingStateSaver keeps copies of the rulesets of a working host, so a

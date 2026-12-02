@@ -15,6 +15,7 @@ import (
 type fakeHostStack struct {
 	t        *testing.T
 	hostMAC  net.HardwareAddr
+	ignore   net.HardwareAddr // a MAC the host had before: frames to it are dropped
 	peerMAC  net.HardwareAddr
 	target   net.IP
 	behavior map[int]string // port -> "open", "drop", "reset", "icmp"
@@ -50,6 +51,9 @@ func (h *fakeHostStack) WriteFrame(f []byte) error {
 	case 0x0800:
 	default:
 		h.t.Fatalf("unexpected ethertype in % x", f)
+	}
+	if h.ignore != nil && net.HardwareAddr(f[0:6]).String() == h.ignore.String() {
+		return nil // addressed to another host now
 	}
 	ip := f[14:34]
 	if checksum(ip, 0) != 0 {
@@ -124,7 +128,7 @@ func TestRunSelfProbe(t *testing.T) {
 		target:   net.IPv4(192, 0, 2, 10).To4(),
 		behavior: map[int]string{22: "open", 3389: "drop", 80: "reset", 443: "icmp"},
 	}
-	res := runSelfProbe(context.Background(), host, host.peerMAC, host.hostMAC, host.target, []int{3389, 22, 80, 443}, 1500*time.Millisecond)
+	res := runSelfProbe(context.Background(), host, host.peerMAC, host.hostMAC, nil, host.target, []int{3389, 22, 80, 443}, 1500*time.Millisecond)
 	got := LocalAccessResult{Probes: res}.Summary()
 	if want := "22 ok, 80 reset, 443 rejected (icmp code 13), 3389 timeout"; got != want {
 		t.Fatalf("got %q, want %q", got, want)

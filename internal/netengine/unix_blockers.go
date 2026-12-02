@@ -161,6 +161,9 @@ func NftFingerprint(t RulesTable) string {
 	var b strings.Builder
 	skip := 0
 	for _, line := range strings.Split(t.Text, "\n") {
+		if strings.Contains(line, probeExemptTag) {
+			continue
+		}
 		if skip > 0 {
 			skip += strings.Count(line, "{") - strings.Count(line, "}")
 			continue
@@ -212,6 +215,9 @@ var iptCounters = regexp.MustCompile(`\[\d+:\d+\]`)
 func IptablesFingerprint(t RulesTable) (fp string, ok bool) {
 	var b strings.Builder
 	for _, line := range strings.Split(t.Text, "\n") {
+		if strings.Contains(line, probeExemptTag) {
+			continue
+		}
 		switch {
 		case strings.HasPrefix(line, ":"):
 			f := strings.Fields(line)
@@ -254,6 +260,254 @@ func EmptyIptablesTable(t RulesTable) string {
 func fingerprint(s string) string {
 	sum := sha256.Sum256([]byte(strings.Join(strings.Fields(s), " ")))
 	return "sha256:" + hex.EncodeToString(sum[:8])
+}
+
+// probeExemptTag marks the rules that admit the self-probe for its few
+// seconds (see exemptProbe). They are left out of fingerprints and of the
+// working copies, so a copy put back never carries one.
+const probeExemptTag = "netriser-probe"
+
+// StripProbeExemption removes the probe's exemption rules from a listing.
+func StripProbeExemption(text string) string {
+	if !strings.Contains(text, probeExemptTag) {
+		return text
+	}
+	var b strings.Builder
+	for _, line := range strings.SplitAfter(text, "\n") {
+		if !strings.Contains(line, probeExemptTag) {
+			b.WriteString(line)
+		}
+	}
+	return b.String()
+}
+
+// NftBaseChains returns the base chains of an nftables table on the input
+// and output hooks: hook -> chain names.
+func NftBaseChains(t RulesTable) map[string][]string {
+	out := map[string][]string{}
+	hook := regexp.MustCompile(`\btype\s+filter\s+hook\s+(input|output)\b`)
+	cur := ""
+	for _, line := range strings.Split(t.Text, "\n") {
+		if m := nftChainStart.FindStringSubmatch(line); m != nil {
+			cur = m[1]
+			continue
+		}
+		if m := hook.FindStringSubmatch(line); m != nil && cur != "" && nftName.MatchString(cur) {
+			out[m[1]] = append(out[m[1]], cur)
+			cur = ""
+		}
+	}
+	return out
+}
+
+var nftName = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
+
+// nftExemptRule is the rule admitting the probe in a base chain on hook.
+func nftExemptRule(hook string, ports []int) []string {
+	var dport []string
+	if len(ports) == 1 {
+		dport = []string{strconv.Itoa(ports[0])}
+	} else {
+		dport = append(dport, "{")
+		for i, p := range ports {
+			s := strconv.Itoa(p)
+			if i < len(ports)-1 {
+				s += ","
+			}
+			dport = append(dport, s)
+		}
+		dport = append(dport, "}")
+	}
+	var r []string
+	if hook == "output" {
+		r = append([]string{"oifname", linuxProbeHostName, "ip", "daddr", probePeerIP.String(), "tcp", "sport"}, dport...)
+	} else {
+		r = append([]string{"iifname", linuxProbeHostName, "ip", "saddr", probePeerIP.String(), "tcp", "dport"}, dport...)
+	}
+	return append(r, "accept", "comment", `"`+probeExemptTag+`"`)
+}
+
+// iptablesExemptRule is the rule admitting the probe in the INPUT or
+// OUTPUT chain of the filter table (without -I/-D and the chain).
+func iptablesExemptRule(chain string, ports []int) []string {
+	var list []string
+	for _, p := range ports {
+		list = append(list, strconv.Itoa(p))
+	}
+	if chain == "OUTPUT" {
+		return []string{"-o", linuxProbeHostName, "-d", probePeerIP.String() + "/32", "-p", "tcp", "-m", "multiport", "--sports", strings.Join(list, ","),
+			"-m", "comment", "--comment", probeExemptTag, "-j", "ACCEPT"}
+	}
+	return []string{"-i", linuxProbeHostName, "-s", probePeerIP.String() + "/32", "-p", "tcp", "-m", "multiport", "--dports", strings.Join(list, ","),
+		"-m", "comment", "--comment", probeExemptTag, "-j", "ACCEPT"}
+}
+
+// nftHandleOf returns the handles of the probe's exemption rules in
+// `nft -a list chain` output.
+func nftExemptHandles(text string) []string {
+	var out []string
+	re := regexp.MustCompile(`# handle (\d+)\s*$`)
+	for _, line := range strings.Split(text, "\n") {
+		if strings.Contains(line, probeExemptTag) {
+			if m := re.FindStringSubmatch(line); m != nil {
+				out = append(out, m[1])
+			}
+		}
+	}
+	return out
+}
+
+// --- clients of the access ports ---------------------------------------------
+
+// ParseSSClients reads `ss -tin state established` output into the
+// connections whose local port is one of ports. Idle is the time since the
+// last segment from the peer (the smaller of lastrcv and lastack); a
+// connection without that information is left out.
+func ParseSSClients(text string, ports []int) []ClientConn {
+	var out []ClientConn
+	var cur *ClientConn
+	ms := regexp.MustCompile(`\blast(rcv|ack):(\d+)`)
+	for _, line := range strings.Split(text, "\n") {
+		if line == "" {
+			continue
+		}
+		if line[0] == ' ' || line[0] == '\t' {
+			if cur == nil {
+				continue
+			}
+			idle := time.Duration(-1)
+			for _, m := range ms.FindAllStringSubmatch(line, -1) {
+				v, err := strconv.ParseInt(m[2], 10, 64)
+				if err != nil {
+					continue
+				}
+				d := time.Duration(v) * time.Millisecond
+				if idle < 0 || d < idle {
+					idle = d
+				}
+			}
+			if idle >= 0 {
+				cur.Idle = idle
+				out = append(out, *cur)
+			}
+			cur = nil
+			continue
+		}
+		cur = nil
+		f := strings.Fields(line)
+		if len(f) < 4 {
+			continue
+		}
+		if _, err := strconv.Atoi(f[0]); err != nil {
+			continue // header
+		}
+		_, lport, ok := splitSSAddr(f[2])
+		if !ok {
+			continue
+		}
+		peer, _, ok := splitSSAddr(f[3])
+		if !ok || !slicesContains(ports, lport) || !remoteClient(peer) {
+			continue
+		}
+		cur = &ClientConn{Port: lport, Peer: peer}
+	}
+	return out
+}
+
+func slicesContains(s []int, v int) bool {
+	for _, x := range s {
+		if x == v {
+			return true
+		}
+	}
+	return false
+}
+
+// splitSSAddr splits "1.2.3.4:22", "[2001:db8::1]:22", "[fe80::1]%eth0:22"
+// or the older "::ffff:1.2.3.4:22".
+func splitSSAddr(s string) (host string, port int, ok bool) {
+	i := strings.LastIndex(s, ":")
+	if i <= 0 {
+		return "", 0, false
+	}
+	p, err := strconv.Atoi(s[i+1:])
+	if err != nil {
+		return "", 0, false
+	}
+	host = s[:i]
+	if j := strings.Index(host, "%"); j >= 0 {
+		host = host[:j]
+	}
+	host = strings.Trim(host, "[]")
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return "", 0, false
+	}
+	if v4 := ip.To4(); v4 != nil {
+		return v4.String(), p, true
+	}
+	return ip.String(), p, true
+}
+
+// remoteClient reports whether a peer address is a client elsewhere: not
+// loopback and not the self-probe's pair.
+func remoteClient(addr string) bool {
+	ip := net.ParseIP(addr)
+	if ip == nil || ip.IsLoopback() || ip.IsUnspecified() {
+		return false
+	}
+	probeNet := net.IPNet{IP: probeHostIP.Mask(net.CIDRMask(probePrefixLen, 32)), Mask: net.CIDRMask(probePrefixLen, 32)}
+	return !probeNet.Contains(ip)
+}
+
+// --- logins --------------------------------------------------------------------
+
+// sshAccepted matches an sshd login in `journalctl -o short-unix` output:
+// "1764700000.123456 host sshd-session[812]: Accepted publickey for ann from
+// 203.0.113.7 port 51234 ssh2: ...".
+var sshAccepted = regexp.MustCompile(`^(\d+)(?:\.\d+)?\s+\S+\s+\S+:\s+Accepted \S+ for (\S+) from (\S+) port \d+`)
+
+// ParseSSHLogins reads the logins from other hosts out of sshd's journal.
+func ParseSSHLogins(text string) []Login {
+	var out []Login
+	for _, line := range strings.Split(text, "\n") {
+		m := sshAccepted.FindStringSubmatch(strings.TrimSpace(line))
+		if m == nil {
+			continue
+		}
+		peer := strings.TrimPrefix(m[3], "::ffff:")
+		if !remoteClient(peer) {
+			continue
+		}
+		sec, err := strconv.ParseInt(m[1], 10, 64)
+		if err != nil {
+			continue
+		}
+		out = append(out, Login{User: m[2], Peer: peer, At: time.Unix(sec, 0)})
+	}
+	return out
+}
+
+// --- firewall tools --------------------------------------------------------------
+
+// linuxFrontends names the firewall tools whose own view shows the saved
+// rules rather than the live ones.
+func linuxFrontends(root string) []string {
+	var out []string
+	if data, err := os.ReadFile(filepath.Join(root, "/etc/ufw/ufw.conf")); err == nil && regexp.MustCompile(`(?m)^\s*ENABLED\s*=\s*yes`).Match(data) {
+		out = append(out, "ufw (ufw status shows /etc/ufw/user*.rules)")
+	}
+	exists := func(p string) bool { _, err := os.Stat(filepath.Join(root, p)); return err == nil }
+	if exists("/etc/firewalld/firewalld.conf") && (exists("/usr/sbin/firewalld") || exists("/usr/bin/firewalld")) {
+		out = append(out, "firewalld (firewall-cmd shows its zones)")
+	}
+	if exists("/etc/iptables/rules.v4") || exists("/etc/iptables/rules.v6") {
+		out = append(out, "iptables-persistent (/etc/iptables/rules.v4, loaded at boot)")
+	}
+	if exists("/etc/nftables.conf") {
+		out = append(out, "nftables (/etc/nftables.conf, loaded at boot)")
+	}
+	return out
 }
 
 // --- systemd -------------------------------------------------------------------

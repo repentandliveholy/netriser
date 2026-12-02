@@ -73,6 +73,19 @@ type Config struct {
 	// builds), even if they ran for a long time without blocking. False keeps
 	// recovery to what changed since the host last worked.
 	LocalBlockUntrustedDrivers bool `yaml:"local_block_untrusted_drivers"`
+	// LocalBlockUndoFirewall lets local block recovery undo a firewall
+	// change (a changed or new ruleset, or a new service that loads rules)
+	// by itself. The self-probe cannot tell a lockout from rules that admit
+	// some sources only (SSH from a few addresses), so by default firewall
+	// changes are reported and never undone automatically (nr blockers
+	// disable does it on request). When true, a change is undone only after
+	// the block lasted LocalBlockRulesGraceSec with no client connected to
+	// or logging in to the host meanwhile.
+	LocalBlockUndoFirewall bool `yaml:"local_block_undo_firewall"`
+	// LocalBlockRulesGraceSec: how long a block must last, with no client
+	// connected or logging in, before local_block_undo_firewall undoes a
+	// firewall change. 0 undoes it at once.
+	LocalBlockRulesGraceSec int `yaml:"local_block_rules_grace_sec"`
 	// AccessPorts are the TCP ports remote access uses (SSH, RDP); the host
 	// connects to those it listens on to detect a local block.
 	AccessPorts []int `yaml:"access_ports"`
@@ -192,6 +205,8 @@ func DefaultConfig() *Config {
 		AllowNetworkRestart:        true,
 		LocalBlockRecovery:         true,
 		LocalBlockUntrustedDrivers: true,
+		LocalBlockUndoFirewall:     false,
+		LocalBlockRulesGraceSec:    3600,
 		AccessPorts:                []int{22, 3389},
 		ProtectedComponents:        []string{},
 		AllowedDefaultInterfaces:   []string{},
@@ -352,6 +367,10 @@ func (c *Config) Validate() error {
 	}
 	if c.PolicyRoutingPriority <= 0 || c.PolicyRoutingPriority >= 32766 {
 		return fmt.Errorf("policy_routing_priority must be between 1 and 32765, got %d", c.PolicyRoutingPriority)
+	}
+
+	if c.LocalBlockRulesGraceSec < 0 {
+		return fmt.Errorf("local_block_rules_grace_sec must be 0 or a number of seconds, got %d", c.LocalBlockRulesGraceSec)
 	}
 
 	// Validate reboot parameters

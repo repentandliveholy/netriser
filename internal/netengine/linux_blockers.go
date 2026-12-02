@@ -231,7 +231,7 @@ func (e *LinuxEngine) SaveWorkingState(ctx context.Context, now time.Time) error
 	}
 	store := e.rules()
 	for _, t := range tables {
-		if err := store.save(t.name, t.fp, t.text, now); err != nil {
+		if err := store.save(t.name, t.fp, StripProbeExemption(t.text), now); err != nil {
 			return err
 		}
 	}
@@ -292,7 +292,7 @@ func (e *LinuxEngine) disableNft(ctx context.Context, b Blocker, table string, a
 		act.Status, act.Description = ActionNotNeeded, "Table "+table+" is already gone"
 		return act
 	}
-	if err := store.writeBackup(b.Name, cur); err != nil {
+	if err := store.writeBackup(b.Name, StripProbeExemption(cur)); err != nil {
 		act.Status, act.Error, act.Description = ActionFailed, err.Error(), "Could not save "+table+" before changing it"
 		return act
 	}
@@ -336,7 +336,7 @@ func (e *LinuxEngine) disableIptables(ctx context.Context, b Blocker, family, ta
 		act.Status, act.Description = ActionNotNeeded, family+" table "+table+" is empty or gone"
 		return act
 	}
-	if err := store.writeBackup(b.Name, cur.Text); err != nil {
+	if err := store.writeBackup(b.Name, StripProbeExemption(cur.Text)); err != nil {
 		act.Status, act.Error, act.Description = ActionFailed, err.Error(), "Could not save "+table+" before changing it"
 		return act
 	}

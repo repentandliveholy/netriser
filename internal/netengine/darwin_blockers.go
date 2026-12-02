@@ -339,3 +339,11 @@ func (e *DarwinEngine) RestoreComponent(ctx context.Context, name string, start 
 	}
 	return act
 }
+
+// FirewallFrontends names /etc/pf.conf, which pf loads at boot.
+func (e *DarwinEngine) FirewallFrontends() []string {
+	if _, err := os.Stat("/etc/pf.conf"); err == nil {
+		return []string{"pf (/etc/pf.conf, loaded at boot)"}
+	}
+	return nil
+}

@@ -77,6 +77,7 @@ func TestSetupAnswersAreApplied(t *testing.T) {
 		"n",                            // add another
 		"", "", "", "",                 // stages 1-3, dns
 		"n",        // untrusted kernel modules
+		"y",        // undo firewall changes
 		"eth1",     // uplink
 		"y", "600", // reboot, outage
 		"n", // auto update
@@ -93,7 +94,7 @@ func TestSetupAnswersAreApplied(t *testing.T) {
 	}
 	if cfg.ObservationMode || cfg.CanaryTargets[1] != "192.0.2.54:53" || cfg.MeshCanaries[0] != "10.0.0.1:22" ||
 		cfg.AllowedDefaultInterfaces[0] != "wg0" || !cfg.AllowVPNBypass || cfg.FullTunnel == nil || !*cfg.FullTunnel || cfg.Overlays[0].Services[0] != "corp-vpn.service" ||
-		cfg.ManagementInterface != "eth1" || cfg.LocalBlockUntrustedDrivers || !cfg.EnableReboot || cfg.RebootMinOutageSec != 600 || cfg.AutoUpdate {
+		cfg.ManagementInterface != "eth1" || cfg.LocalBlockUntrustedDrivers || !cfg.LocalBlockUndoFirewall || !cfg.EnableReboot || cfg.RebootMinOutageSec != 600 || cfg.AutoUpdate {
 		t.Fatalf("answers not applied: %+v\n%s", cfg, out)
 	}
 	if !strings.Contains(flat(out.String()), "the VPN that carries all traffic is stopped") {

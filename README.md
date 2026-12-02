@@ -302,6 +302,45 @@ Never touched on Linux and macOS: SSH, remote desktop tools, VPN and overlay
 clients, NetworkManager, systemd-networkd and resolved, Docker and
 Kubernetes, NetRiser, and `protected_components`.
 
+**Firewall changes and allowlists (since 1.3.7).** The probe's address
+198.18.231.2 is a stranger to the host's firewall, so a host that admits SSH
+only from some addresses drops it although nothing is wrong. Before 1.3.7
+NetRiser took that for a block and put back the world-open copy of the table
+the administrator had just restricted, while `ufw status` kept showing the
+restricted rules. Now:
+
+- Linux: when a port fails, the probe is tried again with a rule admitting
+  only the probe (`-i nrprobe0 -s 198.18.231.2 -p tcp --dport <access_ports>`,
+  comment `netriser-probe`) at the top of every input and output chain of the
+  filter tables (iptables legacy and nft, native nftables tables such as
+  firewalld's). It exists for those few seconds and matches only the
+  temporary veth, so nothing from outside can use it. A port that passes then
+  is "restricted by firewall rules": not a block, unless those rules changed
+  since the host last worked.
+- Before disabling anything, NetRiser checks whether people still get in:
+  an SSH login since the probe began failing (sshd in the journal), or a
+  connection to the failing port that is still sending (`ss -ti`). If so,
+  the host is not cut off and nothing is changed, firewall or not; the log
+  says so once, `nr status` shows "Local Block Held", `nr blockers` shows
+  "Real clients", and it looks again every 10 minutes (Linux).
+- A firewall change (a changed or new ruleset, a new service that loads
+  rules; Linux and macOS) is **only reported** by default: the probe cannot
+  tell an allowlist from a lockout. `nr blockers disable` undoes it on
+  request. `nr setup` asks whether to undo such changes automatically
+  (`local_block_undo_firewall: true`); then one is undone once the block has
+  lasted `local_block_rules_grace_sec` (default 3600) with nobody connecting
+  or logging in. Answer no if SSH is admitted from certain addresses only.
+  A login after such a change accepts it as deliberate (`nr status`:
+  "Firewall Accepted"); a session that merely survived the change does not,
+  since `ufw enable` keeps established sessions while locking out new ones.
+- When NetRiser does replace a ruleset, the live rules no longer match what
+  ufw or firewall-cmd shows. `nr status` and `nr blockers` then say
+  "FIREWALL DIFFERS" (and the log repeats it daily) until you run
+  `nr blockers restore <name>` or reload the firewall configuration.
+
+Kernel modules, Windows drivers and services and other non-firewall causes
+are still undone at the second failed check when nobody gets in.
+
 ```sh
 nr blockers                  # local access check and what would be disabled now
 nr blockers disable          # disable it now (asks; --yes to skip the question)

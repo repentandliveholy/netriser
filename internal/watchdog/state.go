@@ -66,6 +66,38 @@ type WatchdogState struct {
 	// DisabledComponents were disabled by local block recovery; nr blockers
 	// restore sets them back.
 	DisabledComponents []DisabledComponent `json:"disabled_components,omitempty"`
+	// LocalBlockRetryAt: firewall changes are held (see firewall_guard.go);
+	// the guard looks at them again at this time. LocalBlockHeld is the hold
+	// last logged, so it is logged once.
+	LocalBlockRetryAt time.Time `json:"local_block_retry_at,omitempty"`
+	LocalBlockHeld    string    `json:"local_block_held,omitempty"`
+	// AcceptedFirewall are firewall changes recognized as made on purpose
+	// (an allowlist): never suspected again while they stay as they are.
+	AcceptedFirewall []AcceptedFirewall `json:"accepted_firewall,omitempty"`
+	// FirewallDiverged are rulesets NetRiser replaced: the live rules differ
+	// from what the firewall tool (ufw, firewalld) shows until the
+	// administrator restores or reapplies them.
+	FirewallDiverged []FirewallDivergence `json:"firewall_diverged,omitempty"`
+	// DivergedRemindedAt: the last log reminder about FirewallDiverged.
+	DivergedRemindedAt time.Time `json:"diverged_reminded_at,omitempty"`
+}
+
+// AcceptedFirewall is a ruleset or firewall service with the exact content
+// (Image) the guard accepted as deliberate.
+type AcceptedFirewall struct {
+	Name   string    `json:"name"`
+	Image  string    `json:"image"`
+	Reason string    `json:"reason"`
+	At     time.Time `json:"at"`
+}
+
+// FirewallDivergence records a ruleset NetRiser loaded (Image: its
+// fingerprint afterwards) while a firewall tool keeps its own saved copy.
+type FirewallDivergence struct {
+	Name      string    `json:"name"`
+	Image     string    `json:"image,omitempty"`
+	At        time.Time `json:"at"`
+	Frontends []string  `json:"frontends,omitempty"`
 }
 
 // DisabledComponent is a service or driver disabled by local block recovery.

@@ -220,11 +220,18 @@ func divergenceMessage(ds []FirewallDivergence) string {
 // rules changed since (comps is the current inventory). It reports whether
 // state changed.
 func (w *Watchdog) pruneFirewallRecords(state *WatchdogState, comps []netengine.Component) bool {
-	images := map[string]string{}
-	for _, c := range comps {
-		images[strings.ToLower(c.Name)] = c.Image
-	}
+	images := componentImages(comps)
 	changed := false
+	snap := w.loadSnapshot()
+	state.DisabledComponents = slices.DeleteFunc(state.DisabledComponents, func(d DisabledComponent) bool {
+		if !staleRulesRecord(d, images, snap) {
+			return false
+		}
+		w.logger.Info("Firewall rules %s changed since NetRiser replaced them on %s; NetRiser forgets that, so nr blockers restore no longer puts back the copy from then over the current rules (the copy stays in rules/ in the state directory).",
+			d.Name, d.DisabledAt.Local().Format("2006-01-02 15:04"))
+		changed = true
+		return true
+	})
 	state.AcceptedFirewall = slices.DeleteFunc(state.AcceptedFirewall, func(a AcceptedFirewall) bool {
 		gone := images[strings.ToLower(a.Name)] != a.Image
 		changed = changed || gone
@@ -269,4 +276,33 @@ func failingPorts(res netengine.LocalAccessResult, all []int) []int {
 		return all
 	}
 	return out
+}
+
+func componentImages(comps []netengine.Component) map[string]string {
+	images := map[string]string{}
+	for _, c := range comps {
+		images[strings.ToLower(c.Name)] = c.Image
+	}
+	return images
+}
+
+// staleRulesRecord reports whether a replaced ruleset changed since NetRiser
+// replaced it: the live rules are neither what NetRiser left in place nor the
+// replaced ones. Records of 1.3.6 lack PutBack; a snapshot taken after the
+// replacement holds what was left in place then.
+func staleRulesRecord(d DisabledComponent, images map[string]string, snap *netengine.ComponentSnapshot) bool {
+	if !strings.HasPrefix(d.Image, "sha256:") {
+		return false
+	}
+	live, ok := images[strings.ToLower(d.Name)]
+	if !ok || live == "" {
+		return false
+	}
+	putBack := d.PutBack
+	if putBack == "" && snap != nil && snap.TakenAt.After(d.DisabledAt) {
+		if e, ok := snap.Components[strings.ToLower(d.Name)]; ok {
+			putBack = e.Image
+		}
+	}
+	return putBack != "" && live != putBack && live != d.Image
 }

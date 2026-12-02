@@ -372,3 +372,59 @@ func TestRestrictedFromTheStartIsNotABlock(t *testing.T) {
 		t.Fatal("the restriction note is not logged exactly once")
 	}
 }
+
+// Right after the allowlist appears (before the next snapshot), nr blockers
+// lists the changed table as left alone, not as something to disable, so
+// nr blockers disable cannot offer to reopen SSH.
+func TestScanDoesNotOfferToUndoAnAllowlist(t *testing.T) {
+	w, eng, _, _, _ := setupGuard(t)
+	eng.allowlist()
+	scan, _ := w.ScanBlockers(context.Background())
+	if len(scan.Candidates) != 0 || strings.Join(scan.FirewallChanged, ",") != "iptables-nft:filter" {
+		t.Fatalf("candidates %+v, changed %v", scan.Candidates, scan.FirewallChanged)
+	}
+	if len(scan.Access.Restricted()) == 0 || scan.Access.Blocked() {
+		t.Fatalf("access %+v", scan.Access)
+	}
+}
+
+// The OVH state after 1.3.6: a record of the replaced allowlist (without
+// PutBack), the world-open table in place and in the snapshot, then the
+// administrator reloads ufw. The record is stale: restoring it would load
+// the old copy over the current rules, so it is dropped.
+func TestStaleRulesRecordFromOlderVersionIsDropped(t *testing.T) {
+	w, eng, _, clock, logFile := setupGuard(t)
+	state, _ := w.stateMgr.LoadState()
+	state.DisabledComponents = []DisabledComponent{{Name: "iptables-nft:filter", Kernel: true, Image: "sha256:allowlist-1", Reason: "changed since the host last worked", DisabledAt: clock.currentTime.Add(-2 * time.Hour)}}
+	_ = w.stateMgr.SaveState(state)
+	// Still the world-open table NetRiser put back: the record stays.
+	if scan, _ := w.ScanBlockers(context.Background()); len(scan.Disabled) != 1 {
+		t.Fatalf("record dropped while the replaced rules are in place: %+v", scan.Disabled)
+	}
+	eng.comps[0].Image = "sha256:allowlist-2"
+	eng.probe = "restricted"
+	if scan, _ := w.ScanBlockers(context.Background()); len(scan.Disabled) != 0 {
+		t.Fatalf("nr blockers still lists the stale record: %+v", scan.Disabled)
+	}
+	runChecks(w, clock, 3, 40*time.Minute)
+	state, _ = w.stateMgr.LoadState()
+	if len(state.DisabledComponents) != 0 || len(eng.disabledAll) != 0 {
+		t.Fatalf("stale record kept: %+v, disabled %v", state.DisabledComponents, eng.disabledAll)
+	}
+	if !strings.Contains(logText(t, logFile), "NetRiser forgets that") {
+		t.Fatal("dropping the record is not logged")
+	}
+}
+
+// New records remember what NetRiser put in place.
+func TestDisableRecordsWhatWasPutBack(t *testing.T) {
+	w, eng, _, _, _ := setupGuard(t)
+	eng.comps[0].Image = "sha256:changed"
+	eng.probe = "fail"
+	scan, _ := w.ScanBlockers(context.Background())
+	w.DisableBlockers(context.Background(), scan.Candidates)
+	state, _ := w.stateMgr.LoadState()
+	if len(state.DisabledComponents) != 1 || state.DisabledComponents[0].PutBack != "sha256:open" || state.DisabledComponents[0].Image != "sha256:changed" {
+		t.Fatalf("record %+v", state.DisabledComponents)
+	}
+}

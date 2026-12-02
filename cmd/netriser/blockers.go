@@ -220,6 +220,9 @@ func printBlockerScan(scan *watchdog.BlockerScan) {
 			}
 		}
 	}
+	if len(scan.FirewallChanged) > 0 {
+		fmt.Printf("Rules changed: %s since the snapshot; nothing is blocked, so they are left alone\n", strings.Join(scan.FirewallChanged, ", "))
+	}
 	for _, a := range scan.Accepted {
 		fmt.Printf("Accepted:      %s since %s, kept as deliberate: %s\n", a.Name, a.At.Local().Format("2006-01-02 15:04"), a.Reason)
 	}

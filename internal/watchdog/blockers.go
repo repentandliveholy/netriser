@@ -417,11 +417,21 @@ func (w *Watchdog) DisableBlockers(ctx context.Context, blockers []netengine.Blo
 	if state == nil {
 		state = &WatchdogState{Version: CurrentStateVersion}
 	}
+	images := map[string]string{}
+	if comps, err := be.Components(ctx); err == nil {
+		for _, c := range comps {
+			images[strings.ToLower(c.Name)] = c.Image
+		}
+	}
 	for _, d := range done {
+		if strings.HasPrefix(d.Image, "sha256:") {
+			d.PutBack = images[strings.ToLower(d.Name)]
+		}
 		known := false
-		for _, old := range state.DisabledComponents {
+		for i, old := range state.DisabledComponents {
 			if strings.EqualFold(old.Name, d.Name) {
 				known = true
+				state.DisabledComponents[i].PutBack = d.PutBack
 				break
 			}
 		}
@@ -506,6 +516,9 @@ type BlockerScan struct {
 	// local_block_rules_grace_sec.
 	UndoFirewall  bool `json:"local_block_undo_firewall"`
 	RulesGraceSec int  `json:"local_block_rules_grace_sec"`
+	// FirewallChanged names rulesets changed since the snapshot that block
+	// nothing (rules admitting some sources only): left alone.
+	FirewallChanged []string `json:"firewall_changed,omitempty"`
 	// RealAccess describes a client that connected or logged in lately
 	// (since the block began), if any: the host is not cut off.
 	RealAccess string               `json:"real_access,omitempty"`
@@ -527,6 +540,11 @@ func (w *Watchdog) ScanBlockers(ctx context.Context) (*BlockerScan, error) {
 	if !ok {
 		return scan, nil
 	}
+	if comps, err := be.Components(ctx); err == nil {
+		images := componentImages(comps)
+		snap := w.loadSnapshot()
+		scan.Disabled = slices.DeleteFunc(slices.Clone(scan.Disabled), func(d DisabledComponent) bool { return staleRulesRecord(d, images, snap) })
+	}
 	scan.Supported = true
 	baseline, _ := w.engine.DetectBaseline(ctx)
 	var okPorts []int
@@ -547,6 +565,17 @@ func (w *Watchdog) ScanBlockers(ctx context.Context) (*BlockerScan, error) {
 		blockSince = state.LocalBlockSince
 	}
 	scan.RealAccess, _ = w.realAccess(ctx, be, blockSince, failingPorts(scan.Access, w.cfg.AccessPorts))
+	if !scan.Access.Blocked() && !(w.cfg.LocalBlockUndoFirewall && len(scan.Access.Restricted()) > 0) {
+		// Nothing blocks: changed firewall rules are no cause to undo, and
+		// nr blockers disable must not offer to.
+		blockers = slices.DeleteFunc(blockers, func(b netengine.Blocker) bool {
+			if b.FirewallChange() {
+				scan.FirewallChanged = append(scan.FirewallChanged, b.Name)
+				return true
+			}
+			return false
+		})
+	}
 	act, held := w.guardFirewall(blockers, blockSince)
 	scan.Snapshot = snapTime
 	scan.Candidates = append(act, held...)

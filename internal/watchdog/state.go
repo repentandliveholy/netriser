@@ -108,6 +108,10 @@ type DisabledComponent struct {
 	Image         string    `json:"image,omitempty"`
 	Reason        string    `json:"reason"`
 	DisabledAt    time.Time `json:"disabled_at"`
+	// PutBack is the fingerprint of the ruleset NetRiser left in place of a
+	// replaced one (rulesets only). When the live rules differ from it, they
+	// changed since, and restoring the old copy would overwrite them.
+	PutBack string `json:"put_back,omitempty"`
 }
 
 type StateManager struct {

@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.3.7 (not released yet)
+## 1.3.7
 
 Local block recovery no longer reverts an administrator's firewall change
 - Incident (Ubuntu VPS, iptables-nft + ufw): SSH was restricted to a few
@@ -33,6 +33,12 @@ Local block recovery no longer reverts an administrator's firewall change
 - When a ruleset is replaced, `nr status`, `nr blockers` and a daily log line
   say "FIREWALL DIFFERS" (the live rules differ from ufw/firewalld/pf.conf)
   until `nr blockers restore` or the rules change again.
+- `nr blockers` no longer lists changed rules that block nothing (an
+  allowlist) under "Would disable", so `nr blockers disable` cannot offer to
+  reopen SSH; they are shown as "Rules changed ... left alone".
+- A record of a ruleset NetRiser replaced is dropped when the rules change
+  again (for example `ufw reload` after 1.3.6 put back an old table), so
+  `nr blockers restore` no longer loads that old copy over the current rules.
 - Kernel modules, Windows drivers and services, with nobody getting in:
   unchanged (second check).
 
